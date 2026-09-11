@@ -111,6 +111,8 @@ def today_signals(p: research.Panel, patterns: list[tuple[str, ...]] = PAPER_PAT
     surge = (p.volume / p.volume.rolling(20).mean().shift(1)).loc[last]
     tr = pd.concat([p.high - p.low, (p.high - p.close.shift()).abs(), (p.low - p.close.shift()).abs()]).groupby(level=0).max()
     atr = tr.rolling(14).mean().loc[last]
+    adv = (p.close * p.volume).rolling(20).mean().loc[last]
+    close = p.close.loc[last]
     out = []
     for pat in patterns:
         m = liquid.copy()
@@ -118,7 +120,8 @@ def today_signals(p: research.Panel, patterns: list[tuple[str, ...]] = PAPER_PAT
             m &= feats[k].loc[last]
         for s in surge[m[m].index].sort_values(ascending=False).head(MAX_PER_PATTERN).index:
             out.append({"symbol": s, "source": "PAT:" + "&".join(pat), "signal_date": f"{last:%Y-%m-%d}",
-                        "volume_surge": round(float(surge[s]), 2), "atr14": round(float(atr[s]), 4)})
+                        "volume_surge": round(float(surge[s]), 2), "atr14": round(float(atr[s]), 4),
+                        "adv_egp": round(float(adv[s])), "close": float(close[s])})
     return out
 
 

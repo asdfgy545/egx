@@ -9,7 +9,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import bot, config, egxbot, ledger, prices, tv, watchlist
+from . import bot, card, config, egxbot, ledger, notify, prices, tv, watchlist
 from .breakout.cairo_time import CAIRO
 
 
@@ -46,7 +46,9 @@ def _today() -> str:
 def _pre(con) -> None:
     exp = egxbot.token_expiry()
     if exp is None or (exp - datetime.now(exp.tzinfo)).days < 2:
-        print(f"WARNING: EGXBot token expires {exp} — run: python -m egx.run egxbot-login")
+        msg = f"⚠️ EGXBot login expires {exp:%a %d %b %H:%M} UTC" if exp else "⚠️ EGXBot login missing"
+        print(msg)
+        notify.send(msg + " — on the laptop run: uv run python -m egx.run egxbot-login")
     n, _ = egxbot.snapshot()  # fresh symbol list + sectors
     rows = json.loads(egxbot.LIVE_QUOTES.read_text(encoding="utf-8"))["quotes"]
     syms = [q["symbol"] for q in rows]
@@ -67,6 +69,9 @@ def _pre(con) -> None:
     out = config.DATA_DIR / "signals" / f"patterns_{_today()}.json"
     out.write_text(json.dumps(pats, indent=2), encoding="utf-8")
     print(f"PAPER PATTERNS: {', '.join(f'{s['symbol']}({s['source'][4:]})' for s in pats) or 'none'}")
+    text = card.morning(sigs, pats, sectors, datetime.now(CAIRO).date(), con)
+    print(text)
+    notify.send(text)
 
 
 def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
@@ -146,6 +151,8 @@ def main(argv: list[str] | None = None) -> None:
     rs = sub.add_parser("research", help="run all hypotheses (v3: all days, Newey-West t) -> data/research_v3.csv")
     rs.add_argument("--holdout", action="store_true", help="also PRINT the 2025+ holdout (look once, at the end)")
     rs.add_argument("--only", nargs="*", help="subset of hypothesis names")
+    al = sub.add_parser("alert", help="send the tail of today's job log to the owner's Telegram (used on job failure)")
+    al.add_argument("--job", required=True)
     sub.add_parser("report", help="win rate per signal source")
     ts = sub.add_parser("tearsheet", help="quantstats HTML report of net portfolio returns -> data/tearsheet.html")
     ts.add_argument("--source", help="e.g. bot:GOLDEN_STRONG (default: all)")
@@ -179,6 +186,11 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "snapshot":
         n, path = egxbot.snapshot()
         print(f"{n} quotes -> {path.name} + live_quotes.json")
+    elif args.cmd == "alert":
+        log = config.DATA_DIR / "logs" / f"{args.job}_{_today()}.log"
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:] if log.exists() else ["(no log file)"]
+        ok = notify.send(f"❌ EGX job '{args.job}' failed {datetime.now(CAIRO):%a %H:%M}\n" + "\n".join(tail))
+        print("alert sent" if ok else "alert NOT sent")
     elif args.cmd == "pre":
         _pre(con)
     elif args.cmd == "live":
@@ -194,6 +206,11 @@ def main(argv: list[str] | None = None) -> None:
         tv.update_daily(syms, bars=30)
         print(f"resolve: {ledger.resolve(con)}")
         print(f"backup: {_backup_ledger(con)}")
+        text = card.close_summary(con, _today())
+        if datetime.now(CAIRO).weekday() == 3:  # Thursday = last session of the EGX week
+            text += "\n\n" + card.scoreboard(con)
+        print(text)
+        notify.send(text)
     elif args.cmd == "resolve":
         print(f"prices up to {prices.last_date()}: {ledger.resolve(con)}")
     elif args.cmd == "research":
