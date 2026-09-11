@@ -3,7 +3,11 @@ name = "egx"
 version = "0.1.0"
 description = "Lean EGX signal ledger + breakout watcher (paper mode)"
 requires-python = ">=3.12"
-dependencies = ["tzdata; sys_platform == 'win32'"]
+dependencies = [
+    "tzdata; sys_platform == 'win32'",
+    "yfinance>=0.2.50",
+    "telethon>=1.36",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]
