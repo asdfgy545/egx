@@ -111,6 +111,88 @@ def q2_tiers(p: research.Panel) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _portfolio(p: research.Panel, ev: pd.DataFrame, ret: pd.Series, scheme: str, start_equity: float = 100_000.0,
+               max_open: int = 5, risk_pct: float = 0.01, cap_pct: float = 0.20, adv_pct: float = 0.01) -> pd.Series:
+    """Equity after each trading day (P&L booked at exit). scheme: 'EQ' (equity/5 per trade) or 'RISK' (1% risk at 3 ATR)."""
+    idx = {d: i for i, d in enumerate(p.close.index)}
+    atr = atr14(p)
+    equity, open_pos, pnl = start_equity, [], {}
+    order = ev.assign(ret=ret).dropna(subset=["ret"]).sort_values(["date", "rank"])
+    for d, s, adv, r in zip(order.date, order.symbol, order.adv, order.ret):
+        i = idx[d]
+        still = []
+        for x in open_pos:  # positions whose exit close is before this entry's open are closed first
+            if x[0] <= i:
+                equity += x[1] * x[2] / 100
+                pnl[p.close.index[x[0]]] = pnl.get(p.close.index[x[0]], 0.0) + x[1] * x[2] / 100
+            else:
+                still.append(x)
+        open_pos = still
+        if len(open_pos) >= max_open:
+            continue
+        entry = p.open.iat[i + 1, p.open.columns.get_loc(s)]
+        if scheme == "EQ":
+            size = equity / max_open
+        else:
+            a = atr.iat[i, atr.columns.get_loc(s)]
+            size = min(equity * risk_pct / (3 * a) * entry, equity * cap_pct) if a > 0 else 0.0
+        size = min(size, adv_pct * adv)
+        open_pos.append((i + 5, size, r))
+    for x in open_pos:
+        if x[0] < len(p.close.index):
+            pnl[p.close.index[x[0]]] = pnl.get(p.close.index[x[0]], 0.0) + x[1] * x[2] / 100
+    daily = pd.Series(pnl).reindex(p.close.index, fill_value=0.0)
+    return start_equity + daily.cumsum()
+
+
+def q4_sizing(p: research.Panel) -> pd.DataFrame:
+    ev = events(p)
+    ret = simulate(p, ev, "E0")
+    rows = []
+    for name, span in (("design", DESIGN), ("validate", VALIDATE)):
+        m = _period(ev, span)
+        for scheme in ("EQ", "RISK"):
+            eq = _portfolio(p, ev[m], ret[m], scheme).loc[span[0]:span[1]]
+            dr = eq.pct_change().fillna(0)
+            years = max(len(eq) / 245, 1e-9)
+            rows.append({"question": "Q4", "scheme": scheme, "period": name,
+                         "total_return_pct": round((eq.iloc[-1] / eq.iloc[0] - 1) * 100, 1),
+                         "cagr_pct": round(((eq.iloc[-1] / eq.iloc[0]) ** (1 / years) - 1) * 100, 1),
+                         "max_drawdown_pct": round(float((eq / eq.cummax() - 1).min() * 100), 1),
+                         "sharpe": round(float(dr.mean() / dr.std() * np.sqrt(245)) if dr.std() > 0 else float("nan"), 2)})
+    return pd.DataFrame(rows)
+
+
+def q5_agreement(p: research.Panel) -> pd.DataFrame:
+    from . import discover
+
+    feats = discover.features(p)
+    liquid = (p.close * p.volume).rolling(20).mean() >= research.MIN_ADV_EGP
+    masks = [research.volume_breakout(p).notna()]
+    for pat in discover.PAPER_PATTERNS:
+        m = feats[pat[0]]
+        for k in pat[1:]:
+            m = m & feats[k]
+        masks.append(m)
+    count = sum(m.astype(int) for m in masks).where(liquid)
+    ret = research.trade_returns(p, 5).where(liquid)
+    excess = ret.sub(ret.mean(axis=1), axis=0)
+    rows = []
+    for name, span in (("design", DESIGN), ("validate", VALIDATE)):
+        c, e = count.loc[span[0]:span[1]].stack(), excess.loc[span[0]:span[1]].stack()
+        df = pd.DataFrame({"n": c, "x": e}).dropna()
+        df = df[df.n >= 1]
+        df["bucket"] = df.n.clip(upper=3).astype(int).map({1: "1", 2: "2", 3: "3+"})
+        for b, g in df.groupby("bucket"):
+            rows.append({"question": "Q5", "bucket": b, "period": name, "trades": len(g),
+                         "excess": round(g.x.mean(), 2), "win_rate": round((g.x > 0).mean() * 100, 1)})
+        hi, lo = df[df.bucket == "3+"].x, df[df.bucket == "1"].x
+        welch = (hi.mean() - lo.mean()) / np.sqrt(hi.var(ddof=1) / len(hi) + lo.var(ddof=1) / len(lo)) if len(hi) > 2 and len(lo) > 2 else np.nan
+        rows.append({"question": "Q5", "bucket": "3+ minus 1", "period": name, "trades": len(hi),
+                     "excess": round(hi.mean() - lo.mean(), 2), "welch_t": round(float(welch), 2)})
+    return pd.DataFrame(rows)
+
+
 def q3_gap(p: research.Panel) -> pd.DataFrame:
     ev = events(p)
     r = simulate(p, ev, "E0")

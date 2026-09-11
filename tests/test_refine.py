@@ -52,3 +52,13 @@ def test_openstock_news_parser_and_signal_mapping():
            "vol_spikes": [{"ticker": "MPCO"}], "rsi_oversold": []}
     assert [(r["symbol"], r["source"]) for r in openstock.ledger_signals(sig, "2026-09-10")] == [
         ("MPCO", "OS_BREAKOUT"), ("MPCO", "OS_VOL_SPIKE")]
+
+
+def test_portfolio_equal_weight_books_pnl_and_respects_slots():
+    p = _panel()
+    ev = refine.events(p)
+    ret = pd.Series(1.0, index=ev.index)  # every trade +1% net
+    eq = refine._portfolio(p, ev, ret, "EQ", max_open=1, adv_pct=1e9)
+    assert eq.iloc[-1] > 100_000 and eq.is_monotonic_increasing
+    # with one slot, overlapping signals are skipped: gain < 1% per event
+    assert eq.iloc[-1] < 100_000 * 1.01 ** len(ev)

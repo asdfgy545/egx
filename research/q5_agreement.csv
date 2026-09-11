@@ -1,0 +1,9 @@
+question,bucket,period,trades,excess,win_rate,welch_t
+Q5,1,design,764,1.19,49.6,
+Q5,2,design,336,0.21,47.0,
+Q5,3+,design,631,1.64,55.0,
+Q5,3+ minus 1,design,631,0.45,,0.97
+Q5,1,validate,597,1.25,48.6,
+Q5,2,validate,231,1.19,44.6,
+Q5,3+,validate,792,0.96,43.4,
+Q5,3+ minus 1,validate,792,-0.29,,-0.5

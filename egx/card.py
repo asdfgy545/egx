@@ -62,7 +62,8 @@ def morning(vb: list[dict], pats: list[dict], sectors: dict[str, str], today: da
     for s in pats:
         row = by_sym.setdefault(s["symbol"], dict(s, sources=[], live=False))
         row["sources"].append(s["source"])
-    ranked = sorted(by_sym.values(), key=lambda r: (not r["live"], -len(r["sources"]), -r.get("volume_surge", 0)))
+    # Q5: agreement count did not predict excess -> rank by live rule first, then volume surge only
+    ranked = sorted(by_sym.values(), key=lambda r: (not r["live"], -r.get("volume_surge", 0)))
     for r in ranked:
         r["price"], r["sector"] = r.get("close") or 0.0, sectors.get(r["symbol"], "")
     open_rows = con.execute("SELECT DISTINCT symbol FROM signals WHERE kind='rule' AND status='OPEN'").fetchall()
@@ -92,6 +93,7 @@ def morning(vb: list[dict], pats: list[dict], sectors: dict[str, str], today: da
             lines.append(f"   disaster stop ≈ {stop:.2f} (−{sizing.STOP_ATR:.0f} ATR)")
         lines.append("")
     lines.append("Paper = measured, not proven live. Win rates ~50%: the edge is bigger winners, not accuracy.")
+    lines.append("Sizing: equal EGP per position (capital/5). Backtest worst drawdowns were 22–33%: size your capital for that.")
     return "\n".join(lines)
 
 

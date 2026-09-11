@@ -1,8 +1,9 @@
-"""Position sizing for a small account (<100k EGP). Stated defaults; the portfolio comparison is pre-registered separately.
+"""Position sizing for a small account (<100k EGP).
 
-  risk per trade : RISK_PCT of capital lost if the disaster stop (entry - 3*ATR14) is hit
-  position cap   : MAX_POS_PCT of capital in one stock
-  liquidity cap  : MAX_ADV_PCT of the stock's 20-day average turnover per order
+SCHEME = "EQ" (research/RESULTS_SIZING_AGREEMENT_2026-09-11.md, Q4): equal EGP per position = capital / MAX_OPEN.
+Equal-risk (1% at a 3-ATR stop) cut max drawdown ~2/3 but also ~80% of the return (same Sharpe) and failed the
+pre-registered bar; it stays available as SCHEME = "RISK" for a more cautious account. Expect EQ drawdowns of 20-33%.
+  liquidity cap  : MAX_ADV_PCT of the stock's 20-day average turnover per order (both schemes)
   portfolio      : at most MAX_OPEN positions, at most MAX_PER_SECTOR per sector
 """
 
@@ -25,14 +26,18 @@ class Size:
     binding: str  # which limit decided the size
 
 
-def size(capital: float, entry: float, atr: float, adv_egp: float | None) -> Size:
+SCHEME = "EQ"
+
+
+def size(capital: float, entry: float, atr: float, adv_egp: float | None, scheme: str | None = None) -> Size:
     if capital <= 0 or entry <= 0 or atr <= 0:
         return Size(0, 0.0, "invalid")
-    limits = {
-        "risk": capital * RISK_PCT / (STOP_ATR * atr) * entry,
-        "position_cap": capital * MAX_POS_PCT,
-        "liquidity": (adv_egp or float("inf")) * MAX_ADV_PCT,
-    }
+    limits = {"liquidity": (adv_egp or float("inf")) * MAX_ADV_PCT}
+    if (scheme or SCHEME) == "EQ":
+        limits["equal_weight"] = capital / MAX_OPEN
+    else:
+        limits["risk"] = capital * RISK_PCT / (STOP_ATR * atr) * entry
+        limits["position_cap"] = capital * MAX_POS_PCT
     binding = min(limits, key=limits.get)
     shares = int(limits[binding] // entry)
     return Size(shares, round(shares * entry, 2), binding)
