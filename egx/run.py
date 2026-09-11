@@ -74,10 +74,30 @@ def _pre(con) -> None:
     notify.send(text)
 
 
+def _write_openstock_signals(rows: list[dict]) -> None:
+    """Save OpenStock's picks for the NEXT session's open, with an ATR14 for the disaster stop."""
+    from . import refine, research
+
+    if not rows:
+        return
+    p = research.load_panel(start=(datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"))
+    atr = refine.atr14(p).iloc[-1]
+    for r in rows:
+        r["atr14"] = round(float(atr.get(r["symbol"], float("nan"))), 4)
+    rows = [r for r in rows if r["atr14"] == r["atr14"]]  # drop NaN (unknown symbol)
+    nxt = datetime.now(CAIRO).date() + timedelta(days=1)  # next Sun-Thu session
+    while nxt.weekday() in (4, 5):
+        nxt += timedelta(days=1)
+    path = config.DATA_DIR / "signals" / f"openstock_{nxt:%Y-%m-%d}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    print(f"openstock signals for {nxt}: {len(rows)}")
+
+
 def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
-    """Record today's rule trades (live rule + paper patterns) at the session OPEN, as the backtests assume."""
+    """Record today's rule trades (live rule, paper patterns, OpenStock picks) at the session OPEN."""
     rows = []
-    for name in ("volume_breakout", "patterns"):
+    for name in ("volume_breakout", "patterns", "openstock"):
         path = config.DATA_DIR / "signals" / f"{name}_{_today()}.json"
         if path.exists():
             rows += json.loads(path.read_text(encoding="utf-8"))
@@ -90,7 +110,8 @@ def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
         entry = float(q["open"])
         source = s.get("source", "VOLUME_BREAKOUT_5D")
         new += ledger.add(con, {
-            "id": f"{source}:{_today()}:{s['symbol']}", "kind": "rule", "source": source, "symbol": s["symbol"],
+            "id": f"{source}:{_today()}:{s['symbol']}", "kind": "openstock" if source.startswith("OS_") else "rule",
+            "source": source, "symbol": s["symbol"],
             "signal_time": datetime.now(CAIRO).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(),
             "entry": entry, "t1": None, "sl": round(entry - 3 * s["atr14"], 4), "exit_rule": "time:5",
             "setup": f"surge={s['volume_surge']}", "raw": s,
@@ -210,9 +231,10 @@ def main(argv: list[str] | None = None) -> None:
         try:
             from . import openstock
 
-            brief = openstock.fetch_brief()
-            print(f"openstock: {openstock.save(brief).name}")
-            text += "\nMarket: " + openstock.summary(brief)
+            got = openstock.fetch_all()
+            print(f"openstock: {openstock.save(got['brief']).name}, {openstock.save_news(got['news'])} new announcements")
+            text += "\nMarket: " + openstock.summary(got["brief"])
+            _write_openstock_signals(openstock.ledger_signals(got["signals"], _today()))
         except Exception as e:  # optional source: never fails the post job
             print(f"openstock skipped: {e}")
         if datetime.now(CAIRO).weekday() == 3:  # Thursday = last session of the EGX week

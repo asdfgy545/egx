@@ -35,3 +35,20 @@ def test_stop_first_when_stop_and_target_share_a_bar():
     r = refine.simulate(p, ev, "E2").iloc[0]
     atr = refine.atr14(p).iat[20, 0]
     assert abs(r - (((10 - 1.5 * atr) / 10 - 1) * 100 - config.COST_PCT)) < 1e-9
+
+
+def test_openstock_news_parser_and_signal_mapping():
+    from scrapling.parser import Selector
+
+    from egx import openstock
+
+    html = """<div class="border-b"><button><a href="https://openstockeg.com/stocks/SCEM">SCEM</a>
+    <span dir="ltr">10 Sep 2026 · 15:29</span><p class="text-sm font-medium">اسمنت سيناء - بيان</p></button>
+    <div class="news-body"><div class="text-sm">مضمون الاعلان : قرار<br/>مجلس</div>
+    <a href="http://www.egx.com.eg/downloads/Bulletins/1.PDF">pdf</a></div></div>"""
+    rows = openstock.parse_news(Selector(html))
+    assert rows[0]["ticker"] == "SCEM" and rows[0]["time"].startswith("10 Sep 2026") and rows[0]["pdf"].endswith(".PDF")
+    sig = {"breakouts": [{"ticker": "MPCO", "break_flag": "HIGH", "close": 2.6}, {"ticker": "X", "break_flag": "LOW"}],
+           "vol_spikes": [{"ticker": "MPCO"}], "rsi_oversold": []}
+    assert [(r["symbol"], r["source"]) for r in openstock.ledger_signals(sig, "2026-09-10")] == [
+        ("MPCO", "OS_BREAKOUT"), ("MPCO", "OS_VOL_SPIKE")]
