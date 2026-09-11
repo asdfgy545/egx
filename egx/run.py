@@ -27,6 +27,18 @@ def _import_json(path: Path) -> list[dict]:
     return out
 
 
+def _backup_ledger(con) -> Path:
+    """Consistent copy of the ledger (the one irreplaceable file) to OneDrive; prices are re-downloadable."""
+    import sqlite3
+
+    dest_dir = Path(os.environ.get("EGX_BACKUP_DIR") or Path(os.environ.get("OneDrive", Path.home() / "OneDrive")) / "egx-backup")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"ledger_{_today()}.db"
+    with sqlite3.connect(dest) as out:
+        con.backup(out)
+    return dest
+
+
 def _today() -> str:
     return datetime.now(CAIRO).strftime("%Y-%m-%d")
 
@@ -171,6 +183,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"5m bars: {sum(tv.update_intraday(syms).values())} for {len(syms)} open symbols")
         tv.update_daily(syms, bars=30)
         print(f"resolve: {ledger.resolve(con)}")
+        print(f"backup: {_backup_ledger(con)}")
     elif args.cmd == "resolve":
         print(f"prices up to {prices.last_date()}: {ledger.resolve(con)}")
     elif args.cmd == "research":
