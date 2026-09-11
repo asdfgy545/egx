@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
-from . import bot, config, ledger, prices
+from . import bot, config, egxbot, ledger, prices
 from .breakout.cairo_time import CAIRO
 
 
@@ -33,8 +34,11 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--hours", type=int, default=24)
     i = sub.add_parser("import-bot", help="import old bot_signals_*.json files")
     i.add_argument("files", nargs="+", type=Path)
-    u = sub.add_parser("update-prices", help="append new daily bars from yfinance (default: ledger symbols)")
+    u = sub.add_parser("update-prices", help="append daily bars: EGXBot first, yfinance fallback (default: ledger symbols)")
     u.add_argument("symbols", nargs="*")
+    lg = sub.add_parser("egxbot-login", help="weekly: send OTP to your Telegram, then paste it")
+    lg.add_argument("--telegram-id", default=os.environ.get("EGXBOT_TELEGRAM_ID"))
+    sub.add_parser("snapshot", help="save one EGXBot market-watch snapshot (run every few minutes in session)")
     sub.add_parser("resolve", help="resolve open signals against daily prices")
     sub.add_parser("report", help="win rate per signal source")
     args = ap.parse_args(argv)
@@ -46,9 +50,24 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{len(sigs)} signals read, {new} new")
     elif args.cmd == "update-prices":
         syms = args.symbols or [r[0] for r in con.execute("SELECT DISTINCT symbol FROM signals")]
-        added = prices.update(syms)
-        missing = sorted(s for s, n in added.items() if n == 0)
-        print(f"{sum(added.values())} bars added for {len(added) - len(missing)}/{len(added)} symbols; none for: {' '.join(missing)}")
+        try:
+            added = egxbot.update_history(syms)
+        except Exception as e:  # token expired / site down -> yfinance for everything
+            print(f"EGXBot history unavailable ({e}); using yfinance")
+            added = {}
+        rest = [s for s in syms if not added.get(s.upper())]
+        added |= {s: n for s, n in prices.update(rest).items() if n} if rest else {}
+        missing = sorted(s for s in {x.upper() for x in syms} if not added.get(s))
+        print(f"{sum(added.values())} bars added; up to date or no data: {len(missing)} symbols")
+    elif args.cmd == "egxbot-login":
+        if not args.telegram_id:
+            raise SystemExit("pass --telegram-id or set EGXBOT_TELEGRAM_ID in .env")
+        print(egxbot.request_code(args.telegram_id).get("message"))
+        d = egxbot.login(args.telegram_id, input("code from @egx_stock_analyzer_bot: ").strip())
+        print(f"logged in ({d['user'].get('subscription_type')}); token valid until {egxbot.token_expiry():%Y-%m-%d %H:%M} UTC")
+    elif args.cmd == "snapshot":
+        n, path = egxbot.snapshot()
+        print(f"{n} quotes -> {path.name} + live_quotes.json")
     elif args.cmd == "resolve":
         print(f"prices up to {prices.last_date()}: {ledger.resolve(con)}")
     else:

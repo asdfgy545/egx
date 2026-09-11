@@ -1,0 +1,110 @@
+"""EGXBot terminal API client (your own account; token lasts 7 days, re-login weekly with a Telegram OTP).
+
+Endpoints come from the terminal web bundle (egxbot.com/terminal). Free plan: market watch, index summary,
+daily history (100 bars), intraday. Signals/active needs a paid plan — bot signals come via Telegram instead.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import config
+
+API = "https://egxbot.com/api"
+TOKEN_FILE = config.DATA_DIR / "egxbot_login.json"
+SNAPSHOT_DIR = config.DATA_DIR / "quotes"
+LIVE_QUOTES = config.DATA_DIR / "live_quotes.json"  # format read by egx.breakout.live_quote_reader
+
+
+def _request(path: str, body: dict | None = None, token: str | None = None) -> object:
+    req = urllib.request.Request(
+        f"{API}/{path.lstrip('/')}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json",
+                 **({"Authorization": f"Bearer {token}"} if token else {})},
+        method="POST" if body is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def request_code(telegram_id: str) -> dict:
+    return _request("auth/request-code", {"telegram_id": str(telegram_id)})
+
+
+def login(telegram_id: str, code: str) -> dict:
+    d = _request("auth/login", {"telegram_id": str(telegram_id), "code": str(code)})
+    if not (isinstance(d, dict) and d.get("success") and d.get("token")):
+        raise RuntimeError(f"EGXBot login failed: {d.get('error') if isinstance(d, dict) else d}")
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(json.dumps(d), encoding="utf-8")
+    return d
+
+
+def token_expiry(path: Path = TOKEN_FILE) -> datetime | None:
+    if not path.exists():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))["token"].split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return datetime.fromtimestamp(claims["exp"], tz=timezone.utc)
+
+
+def _token() -> str:
+    exp = token_expiry()
+    if exp is None or exp <= datetime.now(timezone.utc):
+        raise RuntimeError("EGXBot token missing/expired — run: python -m egx.run egxbot-login")
+    return json.loads(TOKEN_FILE.read_text(encoding="utf-8"))["token"]
+
+
+def get(endpoint: str) -> object:
+    d = _request(endpoint, token=_token())
+    return d.get("data", d) if isinstance(d, dict) and "data" in d else d
+
+
+def snapshot() -> tuple[int, Path]:
+    """Save one market-watch snapshot: append to data/quotes/YYYY-MM-DD.jsonl and refresh live_quotes.json."""
+    rows = get("Market/getMarketWatch")
+    now = datetime.now(timezone.utc)
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    day_file = SNAPSHOT_DIR / f"{now:%Y-%m-%d}.jsonl"
+    with day_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"fetched_at": now.isoformat(), "rows": rows}, ensure_ascii=False) + "\n")
+    quotes = [
+        {"symbol": r["symbol"], "price": r["price"], "volume": r.get("volume"), "open": r.get("open"),
+         "high": r.get("high"), "low": r.get("low"), "change_pct": r.get("changePercent"),
+         "quote_time": r["timestamp"]}  # naive UTC, as the reader assumes
+        for r in rows if r.get("price")
+    ]
+    LIVE_QUOTES.write_text(json.dumps({"source": "egxbot", "fetched_at": now.isoformat(), "quotes": quotes}), encoding="utf-8")
+    return len(quotes), day_file
+
+
+def sectors() -> dict[str, str]:
+    return {r["symbol"]: r.get("sector") or "" for r in get("Market/getMarketWatch")}
+
+
+def update_history(symbols: list[str], db: Path = config.PRICES_DB) -> dict[str, int]:
+    """Append daily bars (last 100 sessions) from EGXBot into egx_prices.db as SYMBOL.CA."""
+    added: dict[str, int] = {}
+    with sqlite3.connect(db) as con:
+        for sym in sorted({s.upper().removesuffix(".CA") for s in symbols}):
+            (last,) = con.execute("SELECT substr(max(timestamp), 1, 10) FROM prices WHERE symbol = ?", (f"{sym}.CA",)).fetchone()
+            rows = []
+            for b in get(f"Market/getHistory?symbol={sym}") or []:
+                day = f"{datetime.fromtimestamp(b['time'], tz=timezone.utc):%Y-%m-%d}"
+                if last is None or day > last:  # old rows use 07:00 timestamps; never duplicate a day
+                    rows.append((f"{sym}.CA", f"{day} 00:00:00", b["open"], b["high"], b["low"], b["close"], b.get("volume"), b["close"]))
+            before = con.total_changes
+            con.executemany(
+                "INSERT OR IGNORE INTO prices (symbol, timestamp, open, high, low, close, volume, raw_close) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            added[sym] = con.total_changes - before
+            time.sleep(0.3)  # be polite: one symbol at a time
+    return added
