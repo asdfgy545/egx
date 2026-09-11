@@ -90,6 +90,38 @@ def features(p: research.Panel) -> dict[str, pd.DataFrame]:
     return {k: m.fillna(False).astype(bool) for k, m in f.items()}
 
 
+# Significant (t >= 2) in design, validate AND the one-time holdout (research/discovery_final.csv).
+# Paper rules in the live ledger; they replace nothing until live data says so.
+PAPER_PATTERNS: list[tuple[str, ...]] = [
+    ("vol_2x", "day_up_5pct"),
+    ("at_20d_high", "range_expansion"),
+    ("vol_3x", "range_expansion"),
+    ("vol_3x", "day_up_5pct"),
+    ("at_20d_high", "vol_2x"),
+    ("day_up_5pct", "thursday"),  # calendar pair: likely luck, tracked as a watch item
+]
+MAX_PER_PATTERN = 5  # cap per day, ranked by volume surge
+
+
+def today_signals(p: research.Panel, patterns: list[tuple[str, ...]] = PAPER_PATTERNS) -> list[dict]:
+    """Stocks meeting each paper pattern on the LAST day (same features as the scan), liquid only."""
+    feats = features(p)
+    last = p.close.index[-1]
+    liquid = ((p.close * p.volume).rolling(20).mean() >= research.MIN_ADV_EGP).loc[last]
+    surge = (p.volume / p.volume.rolling(20).mean().shift(1)).loc[last]
+    tr = pd.concat([p.high - p.low, (p.high - p.close.shift()).abs(), (p.low - p.close.shift()).abs()]).groupby(level=0).max()
+    atr = tr.rolling(14).mean().loc[last]
+    out = []
+    for pat in patterns:
+        m = liquid.copy()
+        for k in pat:
+            m &= feats[k].loc[last]
+        for s in surge[m[m].index].sort_values(ascending=False).head(MAX_PER_PATTERN).index:
+            out.append({"symbol": s, "source": "PAT:" + "&".join(pat), "signal_date": f"{last:%Y-%m-%d}",
+                        "volume_surge": round(float(surge[s]), 2), "atr14": round(float(atr[s]), 4)})
+    return out
+
+
 def _p_one_sided(t: float) -> float:
     return 1.0 if np.isnan(t) else 0.5 * (1 - erf(t / sqrt(2)))
 

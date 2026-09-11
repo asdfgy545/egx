@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import bot, config, egxbot, ledger, prices, tv, watchlist
@@ -60,22 +60,32 @@ def _pre(con) -> None:
     sigs = watchlist.volume_breakout_signals()
     watchlist.write_signals(sigs, _today())
     print(f"VOLUME BREAKOUT (buy at today's open, hold 5 sessions): {', '.join(f'{s['symbol']} x{s['volume_surge']}' for s in sigs) or 'none'}")
+    from . import discover, research
+
+    start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+    pats = discover.today_signals(research.load_panel(start=start))
+    out = config.DATA_DIR / "signals" / f"patterns_{_today()}.json"
+    out.write_text(json.dumps(pats, indent=2), encoding="utf-8")
+    print(f"PAPER PATTERNS: {', '.join(f'{s['symbol']}({s['source'][4:]})' for s in pats) or 'none'}")
 
 
 def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
-    """Record today's volume-breakout trades at the session OPEN (as the backtest assumes)."""
-    path = config.DATA_DIR / "signals" / f"volume_breakout_{_today()}.json"
-    if not path.exists():
-        return 0
+    """Record today's rule trades (live rule + paper patterns) at the session OPEN, as the backtests assume."""
+    rows = []
+    for name in ("volume_breakout", "patterns"):
+        path = config.DATA_DIR / "signals" / f"{name}_{_today()}.json"
+        if path.exists():
+            rows += json.loads(path.read_text(encoding="utf-8"))
     new = 0
-    for s in json.loads(path.read_text(encoding="utf-8")):
+    for s in rows:
         q = quotes.get(s["symbol"])
         # need today's session open: EGXBot quote_time is naive UTC; session 07:00-11:30 UTC
         if not q or not q.get("open") or not str(q.get("quote_time", "")).startswith(datetime.now(timezone.utc).strftime("%Y-%m-%d")):
             continue
         entry = float(q["open"])
+        source = s.get("source", "VOLUME_BREAKOUT_5D")
         new += ledger.add(con, {
-            "id": f"vb:{_today()}:{s['symbol']}", "kind": "rule", "source": "VOLUME_BREAKOUT_5D", "symbol": s["symbol"],
+            "id": f"{source}:{_today()}:{s['symbol']}", "kind": "rule", "source": source, "symbol": s["symbol"],
             "signal_time": datetime.now(CAIRO).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(),
             "entry": entry, "t1": None, "sl": round(entry - 3 * s["atr14"], 4), "exit_rule": "time:5",
             "setup": f"surge={s['volume_surge']}", "raw": s,
