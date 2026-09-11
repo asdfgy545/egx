@@ -46,6 +46,19 @@ def test_resolve_t1_sl_ambiguous_nofill_timeout_open():
     assert ledger.resolve_one(e, None, sl, flat)["status"] == "INVALID"
 
 
+def test_intraday_bars_order_touches_that_daily_calls_ambiguous():
+    e, t1, sl = 10.0, 10.4, 9.7
+    day = [_bar(1, 10, 10.5, 9.6, 10)]
+    assert ledger.resolve_one(e, t1, sl, day)["status"] == "AMBIGUOUS"
+    five_min = [("2026-05-01 08:00", 10, 10.1, 9.95, 10), ("2026-05-01 08:05", 10, 10.5, 10.0, 10.4),
+                ("2026-05-01 10:00", 10.4, 10.4, 9.6, 9.7)]
+    r = ledger.resolve_one(e, t1, sl, five_min)
+    assert (r["status"], r["exit_date"]) == ("T1", "2026-05-01 08:05")
+    # sessions, not bars: 3 bars on one day never trigger the 2-session NO_FILL rule
+    above = [("2026-05-01 08:00", 11, 11, 10.9, 11)] * 3
+    assert ledger.resolve_one(e, t1, sl, above)["status"] == "OPEN"
+
+
 def test_add_is_idempotent_and_assumes_sl(tmp_path):
     con = ledger.connect(tmp_path / "l.db")
     s = {"kind": "bot", "source": "BUY_REC", "symbol": "comi", "signal_time": "2026-05-06T10:00:00+03:00", "entry": 100.0, "t1": 104.0}

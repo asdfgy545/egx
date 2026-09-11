@@ -16,6 +16,7 @@ def bars(symbol: str, start_date: str, db: Path = PRICES_DB) -> list[Bar]:
             rows = con.execute(
                 "SELECT substr(timestamp, 1, 10), open, high, low, close FROM prices "
                 "WHERE symbol = ? AND substr(timestamp, 1, 10) >= ? AND high IS NOT NULL AND low IS NOT NULL "
+                "AND COALESCE(volume, 1) > 0 "  # zero-volume bars = holidays/no trades (yfinance invents them)
                 "GROUP BY substr(timestamp, 1, 10) ORDER BY 1",  # old DB stores some days twice (00:00 and 07:00)
                 (s, start_date),
             ).fetchall()

@@ -6,10 +6,10 @@ import hashlib
 import json
 import sqlite3
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, prices
+from . import config, prices, tv
 
 FINAL = ("T1", "SL", "AMBIGUOUS", "TIMEOUT", "NO_FILL", "INVALID")
 
@@ -39,6 +39,8 @@ def connect(db: Path = config.LEDGER_DB) -> sqlite3.Connection:
     con = sqlite3.connect(db)
     con.row_factory = sqlite3.Row
     con.execute(SCHEMA)
+    if "basis" not in {r[1] for r in con.execute("PRAGMA table_info(signals)")}:
+        con.execute("ALTER TABLE signals ADD COLUMN basis TEXT")  # '5m' or '1d': which bars resolved it
     return con
 
 
@@ -67,25 +69,29 @@ def add(con: sqlite3.Connection, sig: dict) -> bool:
 
 
 def resolve_one(entry: float, t1: float | None, sl: float, bars: list[prices.Bar]) -> dict:
-    """Pure daily-bar resolution. bars start on the signal day.
+    """Pure resolution over daily OR intraday bars (bar[0] = 'YYYY-MM-DD[ HH:MM]'), starting at the signal.
 
-    Daily bars can't order intraday touches: T1 and SL on the same bar -> AMBIGUOUS (never counted as a win).
+    Windows count sessions (distinct dates), so the same rules hold for 1d and 5m bars.
+    T1 and SL inside one bar -> AMBIGUOUS (never counted as a win); 5m bars make that rare.
     """
     if not t1 or t1 <= entry or sl >= entry:
         return {"status": "INVALID"}
-    fill = next((i for i, b in enumerate(bars[: config.FILL_WINDOW]) if b[3] <= entry <= b[2]), None)
+    days = sorted({b[0][:10] for b in bars})
+    sess = {d: i for i, d in enumerate(days)}
+    fill = next((i for i, b in enumerate(bars) if sess[b[0][:10]] < config.FILL_WINDOW and b[3] <= entry <= b[2]), None)
     if fill is None:
-        return {"status": "NO_FILL" if len(bars) >= config.FILL_WINDOW else "OPEN"}
-    window = bars[fill : fill + config.TIMEOUT_SESSIONS]
+        return {"status": "NO_FILL" if len(days) >= config.FILL_WINDOW else "OPEN"}
+    fill_sess = sess[bars[fill][0][:10]]
+    window = [b for b in bars[fill:] if sess[b[0][:10]] < fill_sess + config.TIMEOUT_SESSIONS]
     hi = lo = entry
-    for date, _o, high, low, close in window:
+    for ts, _o, high, low, close in window:
         hi, lo = max(hi, high), min(lo, low)
         hit_t1, hit_sl = high >= t1, low <= sl
         status = "AMBIGUOUS" if hit_t1 and hit_sl else "T1" if hit_t1 else "SL" if hit_sl else None
         if status:
             exit_px = {"T1": t1, "SL": sl, "AMBIGUOUS": None}[status]
-            return _result(status, bars[fill][0], date, entry, exit_px, hi, lo)
-    if len(window) < config.TIMEOUT_SESSIONS:
+            return _result(status, bars[fill][0], ts, entry, exit_px, hi, lo)
+    if len(days) - fill_sess < config.TIMEOUT_SESSIONS:
         return {"status": "OPEN", "fill_date": bars[fill][0], **_excursions(entry, hi, lo)}
     return _result("TIMEOUT", bars[fill][0], window[-1][0], entry, window[-1][4], hi, lo)
 
@@ -104,12 +110,16 @@ def resolve(con: sqlite3.Connection, prices_db: Path = config.PRICES_DB) -> dict
     counts: dict[str, int] = defaultdict(int)
     rows = con.execute(f"SELECT * FROM signals WHERE status NOT IN ({','.join('?' * len(FINAL))})", FINAL).fetchall()
     for r in rows:
-        res = resolve_one(r["entry"], r["t1"], r["sl"], prices.bars(r["symbol"], r["signal_time"][:10], prices_db))
-        counts[res["status"]] += 1
+        start_utc = datetime.fromisoformat(r["signal_time"]).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        bars, basis = tv.intraday_bars(r["symbol"], start_utc, db=prices_db), "5m"
+        if not bars:
+            bars, basis = prices.bars(r["symbol"], r["signal_time"][:10], prices_db), "1d"
+        res = resolve_one(r["entry"], r["t1"], r["sl"], bars)
+        counts[f"{res['status']}({basis})"] += 1
         con.execute(
-            "UPDATE signals SET status=?, fill_date=?, exit_date=?, ret_pct=?, mfe_pct=?, mae_pct=?, resolved_at=? WHERE id=?",
+            "UPDATE signals SET status=?, fill_date=?, exit_date=?, ret_pct=?, mfe_pct=?, mae_pct=?, basis=?, resolved_at=? WHERE id=?",
             (res["status"], res.get("fill_date"), res.get("exit_date"), res.get("ret_pct"), res.get("mfe_pct"),
-             res.get("mae_pct"), datetime.now().isoformat(timespec="seconds"), r["id"]),
+             res.get("mae_pct"), basis, datetime.now().isoformat(timespec="seconds"), r["id"]),
         )
     con.commit()
     return dict(counts)
@@ -121,7 +131,7 @@ def report(con: sqlite3.Connection) -> list[dict]:
     for r in con.execute(
         "SELECT kind || ':' || COALESCE(source, '?') AS grp, COUNT(*) n, "
         "SUM(status='T1') t1, SUM(status='SL') sl, SUM(status='AMBIGUOUS') amb, SUM(status='TIMEOUT') tmo, "
-        "SUM(status='NO_FILL') nofill, SUM(status='OPEN') open, SUM(status='INVALID') invalid, "
+        "SUM(status='NO_FILL') nofill, SUM(status='OPEN') open, SUM(status='INVALID') invalid, SUM(basis='5m') m5, "
         "AVG(CASE WHEN status IN ('T1','SL','TIMEOUT') THEN ret_pct END) avg_ret "
         "FROM signals GROUP BY grp ORDER BY n DESC"
     ):
@@ -129,5 +139,27 @@ def report(con: sqlite3.Connection) -> list[dict]:
         decided = d["t1"] + d["sl"] + d["amb"]
         d["win_rate"] = round(d["t1"] / decided * 100, 1) if decided else None
         d["avg_ret"] = round(d["avg_ret"], 2) if d["avg_ret"] is not None else None
+        d["avg_net"] = round(d["avg_ret"] - config.COST_PCT, 2) if d["avg_ret"] is not None else None
         out.append(d)
     return out
+
+
+def daily_returns(con: sqlite3.Connection, kind_source: str | None = None):
+    """Equal-weight portfolio returns by exit day, net of costs: each closed trade uses 1/MAX_OPEN of capital.
+
+    ponytail: ignores capacity (more than MAX_OPEN overlapping trades still all count); simulate slots if it matters.
+    """
+    import pandas as pd
+
+    q = "SELECT substr(exit_date, 1, 10) d, ret_pct FROM signals WHERE status IN ('T1','SL','TIMEOUT')"
+    args: tuple = ()
+    if kind_source:
+        q += " AND kind || ':' || source = ?"
+        args = (kind_source,)
+    df = pd.DataFrame(con.execute(q, args).fetchall(), columns=["d", "ret"])
+    if df.empty:
+        return pd.Series(dtype=float)
+    df["net"] = (df["ret"] - config.COST_PCT) / 100 / config.MAX_OPEN
+    s = df.groupby("d")["net"].sum()
+    s.index = pd.to_datetime(s.index)
+    return s.sort_index()

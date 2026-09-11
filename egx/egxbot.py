@@ -90,21 +90,26 @@ def sectors() -> dict[str, str]:
 
 
 def update_history(symbols: list[str], db: Path = config.PRICES_DB) -> dict[str, int]:
-    """Append daily bars (last 100 sessions) from EGXBot into egx_prices.db as SYMBOL.CA."""
+    """Load daily bars (last ~100 sessions) from EGXBot into egx_prices.db as SYMBOL.CA.
+
+    EGXBot is authoritative inside its window: existing rows there (yfinance fills holidays with fake
+    zero-volume bars and repeats stale closes) are replaced. Returns bars written per symbol.
+    """
     added: dict[str, int] = {}
     with sqlite3.connect(db) as con:
         for sym in sorted({s.upper().removesuffix(".CA") for s in symbols}):
-            (last,) = con.execute("SELECT substr(max(timestamp), 1, 10) FROM prices WHERE symbol = ?", (f"{sym}.CA",)).fetchone()
-            rows = []
-            for b in get(f"Market/getHistory?symbol={sym}") or []:
-                day = f"{datetime.fromtimestamp(b['time'], tz=timezone.utc):%Y-%m-%d}"
-                if last is None or day > last:  # old rows use 07:00 timestamps; never duplicate a day
-                    rows.append((f"{sym}.CA", f"{day} 00:00:00", b["open"], b["high"], b["low"], b["close"], b.get("volume"), b["close"]))
-            before = con.total_changes
-            con.executemany(
-                "INSERT OR IGNORE INTO prices (symbol, timestamp, open, high, low, close, volume, raw_close) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
-            added[sym] = con.total_changes - before
+            rows = [
+                (f"{sym}.CA", f"{datetime.fromtimestamp(b['time'], tz=timezone.utc):%Y-%m-%d} 00:00:00",
+                 b["open"], b["high"], b["low"], b["close"], b.get("volume"), b["close"])
+                for b in get(f"Market/getHistory?symbol={sym}") or []
+            ]
+            if rows:
+                start = min(r[1][:10] for r in rows)
+                con.execute("DELETE FROM prices WHERE symbol = ? AND substr(timestamp, 1, 10) >= ?", (f"{sym}.CA", start))
+                con.executemany(
+                    "INSERT INTO prices (symbol, timestamp, open, high, low, close, volume, raw_close) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+            added[sym] = len(rows)
             time.sleep(0.3)  # be polite: one symbol at a time
     return added
