@@ -10,6 +10,7 @@ dependencies = [
     "tvkit>=0.1",
     "quantstats>=0.0.64",
     "scrapling[fetchers]>=0.4.15",
+    "holidays>=0.104",
 ]
 
 [dependency-groups]

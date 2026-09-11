@@ -98,7 +98,7 @@ PAPER_PATTERNS: list[tuple[str, ...]] = [
     ("vol_3x", "range_expansion"),
     ("vol_3x", "day_up_5pct"),
     ("at_20d_high", "vol_2x"),
-    ("day_up_5pct", "thursday"),  # calendar pair: likely luck, tracked as a watch item
+    # ("day_up_5pct", "thursday") dropped 2026-09-11: holdout t 3.65 -> 0.81 on dividend-adjusted data (calendar luck)
 ]
 MAX_PER_PATTERN = 5  # cap per day, ranked by volume surge
 

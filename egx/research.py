@@ -35,10 +35,14 @@ class Panel:
     volume: pd.DataFrame
 
 
-def load_panel(db: Path = config.PRICES_DB, start: str = "2010-01-01") -> Panel:
+def load_panel(db: Path = config.PRICES_DB, start: str = "2010-01-01", adjusted: bool = True) -> Panel:
+    """adjusted=True: dividend-adjusted bars (prices_div) so ex-dividend drops are not fake crashes.
+    Falls back to split-only `prices` if the adjusted table is missing."""
     with sqlite3.connect(db) as con:
+        has_div = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'prices_div'").fetchone()
+        table = "prices_div" if adjusted and has_div else "prices"
         df = pd.read_sql_query(
-            "SELECT replace(symbol, '.CA', '') s, substr(timestamp, 1, 10) d, open, high, low, close, volume FROM prices "
+            f"SELECT replace(symbol, '.CA', '') s, substr(timestamp, 1, 10) d, open, high, low, close, volume FROM {table} "
             "WHERE symbol LIKE '%.CA' AND timestamp >= ? AND COALESCE(volume, 0) > 0 AND open > 0",
             con, params=(start,),
         )

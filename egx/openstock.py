@@ -73,6 +73,30 @@ def fetch_all() -> dict:
     return {"brief": brief, "signals": signals, "news": news}
 
 
+def backfill_news(max_pages: int = 400, pause: float = 3.0) -> tuple[int, int]:
+    """One-time history pull of /news?page=N (oldest pages last). Stops at an empty page or any error.
+    Returns (pages_read, new_rows_saved)."""
+    from scrapling.fetchers import FetcherSession
+
+    pages = new = 0
+    with FetcherSession(impersonate="chrome") as s:
+        _login(s)
+        for n in range(1, max_pages + 1):
+            time.sleep(pause)
+            r = s.get(f"{BASE}/news?page={n}")
+            if r.status != 200:
+                print(f"news backfill: stopped at page {n}, HTTP {r.status}")
+                break
+            items = parse_news(r)
+            if not items:
+                break
+            pages += 1
+            new += save_news(items)
+            if n % 20 == 0:
+                print(f"news backfill: page {n}, {new} new so far")
+    return pages, new
+
+
 def fetch_brief() -> dict:
     return fetch_all()["brief"]
 

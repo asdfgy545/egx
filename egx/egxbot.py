@@ -85,6 +85,64 @@ def snapshot() -> tuple[int, Path]:
     return len(quotes), day_file
 
 
+def trade_flow(min_value_egp: float = 10_000_000, pause: float = 1.2) -> dict[str, dict]:
+    """Per-stock aggressor flow for today (Market/getTradeSummary: buy vs sell volume by price level), for stocks that
+    traded >= min_value_egp today. Saved daily -> our own history of buy/sell pressure per stock."""
+    rows = get("Market/getMarketWatch")
+    syms = [r["symbol"] for r in rows if (r.get("value") or 0) >= min_value_egp]
+    # label with the SESSION date (latest trade timestamp), not the day we fetch it
+    out: dict[str, dict] = {"_session": max(str(r.get("timestamp", ""))[:10] for r in rows if (r.get("volume") or 0) > 0)}
+    for sym in syms:
+        try:
+            levels = get(f"Market/getTradeSummary?symbol={sym}") or []
+        except Exception as e:  # 429/timeout: keep what we have, never fail the job
+            out[sym] = {"error": type(e).__name__}
+            time.sleep(pause * 5)
+            continue
+        buy = sum(l.get("buyVolume") or 0 for l in levels)
+        sell = sum(l.get("sellVolume") or 0 for l in levels)
+        vwap_buy = sum((l.get("buyVolume") or 0) * l["price"] for l in levels) / buy if buy else None
+        out[sym] = {"buy_vol": buy, "sell_vol": sell, "net_vol": buy - sell,
+                    "buy_ratio": round(buy / (buy + sell), 4) if buy + sell else None,
+                    "vwap_buy": round(vwap_buy, 4) if vwap_buy else None, "levels": len(levels)}
+        time.sleep(pause)
+    return out
+
+
+def save_trade_flow(flow: dict[str, dict]) -> Path:
+    day = flow.get("_session") or f"{datetime.now(timezone.utc):%Y-%m-%d}"
+    path = config.DATA_DIR / "tradeflow" / f"{day}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(flow, indent=1), encoding="utf-8")
+    return path
+
+
+FUND_FIELDS = ("price", "marketCap", "peRatio", "eps", "dividendYield", "freeFloat", "high52Week", "low52Week",
+               "avgVolume30D", "liquidity", "sector", "isEgx30", "isEgx70")
+
+
+def close_day_files(day: str) -> dict[str, str]:
+    """After the close: (1) save end-of-day fundamentals from the last snapshot, (2) gzip the day's 2-minute
+    snapshot file (~33 MB/day raw -> ~10x smaller). Returns what was written."""
+    import gzip
+    import shutil
+
+    out: dict[str, str] = {}
+    snap = SNAPSHOT_DIR / f"{day}.jsonl"
+    if snap.exists():
+        last = json.loads(snap.read_text(encoding="utf-8").splitlines()[-1])
+        fund = {r["symbol"]: {k: r.get(k) for k in FUND_FIELDS} for r in last["rows"]}
+        fpath = config.DATA_DIR / "fundamentals" / f"{day}.json"
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(json.dumps(fund, ensure_ascii=False), encoding="utf-8")
+        out["fundamentals"] = fpath.name
+        with snap.open("rb") as src, gzip.open(f"{snap}.gz", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        snap.unlink()
+        out["snapshots"] = f"{snap.name}.gz"
+    return out
+
+
 def sectors() -> dict[str, str]:
     return {r["symbol"]: r.get("sector") or "" for r in get("Market/getMarketWatch")}
 
@@ -98,18 +156,26 @@ def update_history(symbols: list[str], db: Path = config.PRICES_DB) -> dict[str,
     added: dict[str, int] = {}
     with sqlite3.connect(db) as con:
         for sym in sorted({s.upper().removesuffix(".CA") for s in symbols}):
+            try:
+                bars = get(f"Market/getHistory?symbol={sym}") or []
+            except Exception:  # 429 / timeout: skip this symbol, back off, keep going
+                added[sym] = 0
+                time.sleep(8)
+                continue
             rows = [
                 (f"{sym}.CA", f"{datetime.fromtimestamp(b['time'], tz=timezone.utc):%Y-%m-%d} 00:00:00",
                  b["open"], b["high"], b["low"], b["close"], b.get("volume"), b["close"])
-                for b in get(f"Market/getHistory?symbol={sym}") or []
+                for b in bars if b.get("close")
             ]
             if rows:
                 start = min(r[1][:10] for r in rows)
-                con.execute("DELETE FROM prices WHERE symbol = ? AND substr(timestamp, 1, 10) >= ?", (f"{sym}.CA", start))
-                con.executemany(
-                    "INSERT INTO prices (symbol, timestamp, open, high, low, close, volume, raw_close) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    rows,
-                )
+                for table in ("prices", "prices_div"):  # no dividend info here: same bars in both
+                    con.execute(f"CREATE TABLE IF NOT EXISTS {table} AS SELECT * FROM prices WHERE 0")
+                    con.execute(f"DELETE FROM {table} WHERE symbol = ? AND substr(timestamp, 1, 10) >= ?", (f"{sym}.CA", start))
+                    con.executemany(
+                        f"INSERT OR REPLACE INTO {table} (symbol, timestamp, open, high, low, close, volume, raw_close) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
             added[sym] = len(rows)
-            time.sleep(0.3)  # be polite: one symbol at a time
+            time.sleep(1.5)  # 0.3 s triggered HTTP 429 on 318 symbols
     return added

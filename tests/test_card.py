@@ -4,8 +4,9 @@ from egx import card, ledger
 
 
 def test_exit_day_skips_friday_saturday():
-    assert card.exit_day(date(2026, 9, 13)) == date(2026, 9, 17)   # Sun -> Thu
-    assert card.exit_day(date(2026, 9, 16)) == date(2026, 9, 22)   # Wed -> next Tue
+    assert card.exit_day(date(2026, 9, 13), closed=set()) == date(2026, 9, 17)   # Sun -> Thu
+    assert card.exit_day(date(2026, 10, 4), closed={date(2026, 10, 8)}) == date(2026, 10, 11)  # holiday skipped
+    assert card.exit_day(date(2026, 9, 16), closed=set()) == date(2026, 9, 22)   # Wed -> next Tue
 
 
 def test_morning_card_ranks_live_rule_first_and_merges_patterns(tmp_path, monkeypatch):

@@ -13,22 +13,42 @@ LIVE_SOURCE = "VOLUME_BREAKOUT_5D"
 
 
 def _stats() -> dict[str, str]:
-    """One-line track record per source from the saved research tables (validate 2023-24 and holdout 2025+)."""
-    out = {LIVE_SOURCE: "2023-24 +2.27%/trade vs market (t 2.46), 2025-26 +1.10% · win ~50%"}
-    f = config.ROOT / "research" / "discovery_final.csv"
-    if f.exists():
-        for r in pd.read_csv(f).itertuples():
-            key = "PAT:" + r.pattern.replace(" & ", "&")
-            out[key] = f"2023-24 {r.excess_v:+.2f}% (t {r.t_v:.1f}), 2025-26 {r.excess_h:+.2f}% (t {r.t_h:.1f}) · win {r.win_rate_h:.0f}%"
+    """One-line track record per source from the dividend-adjusted research tables (v4: validate 2023-24, holdout 2025+)."""
+    out: dict[str, str] = {}
+    vb = config.ROOT / "research" / "v4_divadj_volume_breakout.csv"
+    if vb.exists():
+        t = pd.read_csv(vb).query("hypothesis == 'volume_breakout'").set_index("period")
+        out[LIVE_SOURCE] = (f"2023-24 {t.at['validate', 'edge']:+.2f}%/trade vs market (t {t.at['validate', 't_stat']:.1f}), "
+                            f"2025-26 {t.at['holdout', 'edge']:+.2f}% (t {t.at['holdout', 't_stat']:.1f}) · win {t.at['holdout', 'win_rate']:.0f}%")
+    pf = config.ROOT / "research" / "v4_divadj_patterns.csv"
+    if pf.exists():
+        d = pd.read_csv(pf)
+        for pat, g in d.groupby("pattern"):
+            g = g.set_index("period")
+            out["PAT:" + pat.replace(" & ", "&")] = (
+                f"2023-24 {g.at['validate', 'excess']:+.2f}% (t {g.at['validate', 't']:.1f}), "
+                f"2025-26 {g.at['holdout', 'excess']:+.2f}% (t {g.at['holdout', 't']:.1f}) · win {g.at['holdout', 'win_rate']:.0f}%")
     return out
 
 
-def exit_day(start: date, sessions: int = 5) -> date:
-    """Close of the Nth session counting today; EGX trades Sun-Thu (holidays not modelled)."""
+def _holidays() -> set[date]:
+    """Egyptian public holidays (holidays.EG). The government sometimes MOVES holidays to Thu/Sun, which no calendar
+    knows in advance -> the exit date on the card is an estimate. Ledger exits count real sessions, so they are exact."""
+    try:
+        import holidays
+
+        return set(holidays.EG(years=range(date.today().year, date.today().year + 2)))
+    except Exception:
+        return set()
+
+
+def exit_day(start: date, sessions: int = 5, closed: set[date] | None = None) -> date:
+    """Close of the Nth session counting today; EGX trades Sun-Thu, minus known holidays."""
+    closed = _holidays() if closed is None else closed
     d, n = start, 1
     while n < sessions:
         d += timedelta(days=1)
-        if d.weekday() not in (4, 5):  # Fri, Sat
+        if d.weekday() not in (4, 5) and d not in closed:  # Fri, Sat, holidays
             n += 1
     return d
 
@@ -53,7 +73,7 @@ def morning(vb: list[dict], pats: list[dict], sectors: dict[str, str], today: da
     rows = sizing.allocate(ranked, capital or 100_000, open_syms, open_secs)
 
     ex = exit_day(today)
-    lines = [f"📊 EGX signals {today:%a %d %b} — buy at the 10:00 OPEN, sell at the close of {ex:%a %d %b}",
+    lines = [f"📊 EGX signals {today:%a %d %b} — buy at the 10:00 OPEN, sell at the close of {ex:%a %d %b} (≈ if a holiday moves)",
              f"Open positions: {len(open_syms)}/{sizing.MAX_OPEN}" + ("" if capital else " · set EGX_CAPITAL in .env for EGP sizes"), ""]
     if not rows:
         lines.append("No signals today.")

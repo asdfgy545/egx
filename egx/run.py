@@ -39,6 +39,22 @@ def _backup_ledger(con) -> Path:
     return dest
 
 
+def _latest_sectors() -> dict[str, str]:
+    """Sector per symbol from the newest end-of-day fundamentals file, else the newest raw snapshot."""
+    fund = sorted((config.DATA_DIR / "fundamentals").glob("*.json"))
+    if fund:
+        return {s: (v.get("sector") or "") for s, v in json.loads(fund[-1].read_text(encoding="utf-8")).items()}
+    snap = sorted((config.DATA_DIR / "quotes").glob("*.jsonl"))
+    return {r["symbol"]: r.get("sector") or "" for r in json.loads(snap[-1].read_text(encoding="utf-8").splitlines()[-1])["rows"]} if snap else {}
+
+
+def flow_universe(min_value_egp: float = 10_000_000) -> dict[str, float]:
+    """Stocks that traded >= 10M EGP in the last snapshot (liquid set for intraday + flow collection)."""
+    q = json.loads(egxbot.LIVE_QUOTES.read_text(encoding="utf-8"))["quotes"] if egxbot.LIVE_QUOTES.exists() else []
+    return {x["symbol"]: (x.get("volume") or 0) * (x.get("price") or 0) for x in q
+            if config.tradable(x["symbol"]) and (x.get("volume") or 0) * (x.get("price") or 0) >= min_value_egp}
+
+
 def _today() -> str:
     return datetime.now(CAIRO).strftime("%Y-%m-%d")
 
@@ -54,6 +70,10 @@ def _pre(con) -> None:
     syms = [q["symbol"] for q in rows]
     got = tv.update_daily(syms, bars=30)
     print(f"daily bars: {sum(1 for v in got.values() if v)}/{len(syms)} symbols refreshed")
+    gaps = [s for s, n in got.items() if not n and config.tradable(s)]  # TradingView doesn't carry these
+    if gaps:
+        filled = egxbot.update_history(gaps)
+        print(f"EGXBot filled {sum(1 for v in filled.values() if v)}/{len(gaps)} symbols TradingView lacks")
     sectors = {r["symbol"]: r.get("sector") or "" for r in json.loads(
         (egxbot.SNAPSHOT_DIR / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl").read_text(encoding="utf-8").splitlines()[-1])["rows"]}
     cands = watchlist.build(sectors=sectors)
@@ -70,6 +90,11 @@ def _pre(con) -> None:
     out.write_text(json.dumps(pats, indent=2), encoding="utf-8")
     print(f"PAPER PATTERNS: {', '.join(f'{s['symbol']}({s['source'][4:]})' for s in pats) or 'none'}")
     text = card.morning(sigs, pats, sectors, datetime.now(CAIRO).date(), con)
+    from . import health
+
+    issues = health.check()
+    if issues:
+        text += "\n\n🩺 Data health:\n" + "\n".join(f"  • {i}" for i in issues)
     print(text)
     notify.send(text)
 
@@ -114,7 +139,7 @@ def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
             "source": source, "symbol": s["symbol"],
             "signal_time": datetime.now(CAIRO).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(),
             "entry": entry, "t1": None, "sl": round(entry - 3 * s["atr14"], 4), "exit_rule": "time:5",
-            "setup": f"surge={s['volume_surge']}", "raw": s,
+            "setup": f"surge={s.get('volume_surge')}", "raw": s,  # OpenStock rows have no volume_surge
         })
     return new
 
@@ -174,6 +199,7 @@ def main(argv: list[str] | None = None) -> None:
     rs.add_argument("--only", nargs="*", help="subset of hypothesis names")
     al = sub.add_parser("alert", help="send the tail of today's job log to the owner's Telegram (used on job failure)")
     al.add_argument("--job", required=True)
+    sub.add_parser("health", help="data coverage check (also appended to the morning card)")
     sub.add_parser("report", help="win rate per signal source")
     ts = sub.add_parser("tearsheet", help="quantstats HTML report of net portfolio returns -> data/tearsheet.html")
     ts.add_argument("--source", help="e.g. bot:GOLDEN_STRONG (default: all)")
@@ -212,6 +238,11 @@ def main(argv: list[str] | None = None) -> None:
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:] if log.exists() else ["(no log file)"]
         ok = notify.send(f"❌ EGX job '{args.job}' failed {datetime.now(CAIRO):%a %H:%M}\n" + "\n".join(tail))
         print("alert sent" if ok else "alert NOT sent")
+    elif args.cmd == "health":
+        from . import health
+
+        issues = health.check()
+        print("\n".join(issues) if issues else "all data sources current")
     elif args.cmd == "pre":
         _pre(con)
     elif args.cmd == "live":
@@ -226,8 +257,27 @@ def main(argv: list[str] | None = None) -> None:
         print(f"5m bars: {sum(tv.update_intraday(syms).values())} for {len(syms)} open symbols")
         tv.update_daily(syms, bars=30)
         print(f"resolve: {ledger.resolve(con)}")
+        try:
+            print(f"macro: {tv.update_macro(bars=30)}")
+        except Exception as e:
+            print(f"macro skipped: {e}")
         print(f"backup: {_backup_ledger(con)}")
         text = card.close_summary(con, _today())
+        try:
+            liquid = [s for s, v in flow_universe().items()]
+            n5 = tv.update_intraday(liquid, bars=120)  # ~2 sessions of 5m bars; history accumulates in the DB
+            print(f"5m bars for {sum(1 for v in n5.values() if v)}/{len(liquid)} liquid stocks")
+        except Exception as e:
+            print(f"intraday top-up skipped: {e}")
+        try:
+            print(f"close files: {egxbot.close_day_files(datetime.now(timezone.utc).strftime('%Y-%m-%d'))}")
+        except Exception as e:
+            print(f"close files skipped: {e}")
+        try:
+            flow = egxbot.trade_flow()
+            print(f"trade flow: {egxbot.save_trade_flow(flow).name}, {sum(isinstance(v, dict) and 'error' not in v for v in flow.values())}/{len(flow) - 1} stocks")
+        except Exception as e:  # optional source: never fails the post job
+            print(f"trade flow skipped: {e}")
         try:
             from . import openstock
 
@@ -248,8 +298,7 @@ def main(argv: list[str] | None = None) -> None:
 
         from . import research
 
-        snap = sorted((config.DATA_DIR / "quotes").glob("*.jsonl"))[-1]
-        sectors = {r["symbol"]: r.get("sector") or "" for r in json.loads(snap.read_text(encoding="utf-8").splitlines()[-1])["rows"]}
+        sectors = _latest_sectors()
         research.HYPOTHESES["sector_momentum"] = research.sector_momentum_factory(sectors)
         unknown = set(args.only or []) - set(research.HYPOTHESES)
         if unknown:
