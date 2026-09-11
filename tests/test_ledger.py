@@ -59,6 +59,16 @@ def test_intraday_bars_order_touches_that_daily_calls_ambiguous():
     assert ledger.resolve_one(e, t1, sl, above)["status"] == "OPEN"
 
 
+def test_time_exit_ignores_target_and_exits_after_n_sessions():
+    e, sl = 10.0, 9.0
+    bars = [_bar(d, 10, 10 + d * 0.3, 9.8, 10 + d * 0.2) for d in range(1, 9)]  # rallies through any T1
+    r = ledger.resolve_one(e, None, sl, bars, hold=5)
+    assert (r["status"], r["exit_date"], r["ret_pct"]) == ("TIME", "2026-05-05", 10.0)  # close of 5th session
+    assert ledger.resolve_one(e, None, sl, bars[:3], hold=5)["status"] == "OPEN"
+    crash = bars[:2] + [_bar(3, 10, 10.1, 8.5, 8.7)] + bars[3:]
+    assert ledger.resolve_one(e, None, sl, crash, hold=5)["status"] == "SL"  # disaster stop still works
+
+
 def test_add_is_idempotent_and_assumes_sl(tmp_path):
     con = ledger.connect(tmp_path / "l.db")
     s = {"kind": "bot", "source": "BUY_REC", "symbol": "comi", "signal_time": "2026-05-06T10:00:00+03:00", "entry": 100.0, "t1": 104.0}

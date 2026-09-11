@@ -42,7 +42,7 @@ def load_panel(db: Path = config.PRICES_DB, start: str = "2010-01-01") -> Panel:
             "WHERE symbol LIKE '%.CA' AND timestamp >= ? AND COALESCE(volume, 0) > 0 AND open > 0",
             con, params=(start,),
         )
-    df = df.drop_duplicates(["s", "d"])
+    df = df[df["s"].map(config.tradable)].drop_duplicates(["s", "d"])
     wide = {k: df.pivot(index="d", columns="s", values=k).sort_index() for k in ("open", "high", "low", "close", "volume")}
     for w in wide.values():
         w.index = pd.to_datetime(w.index)
@@ -144,8 +144,24 @@ def trade_returns(p: Panel, hold: int) -> pd.DataFrame:
     return gross * 100 - config.COST_PCT
 
 
-def evaluate(p: Panel, name: str, hold: int = 10, top_k: int = TOP_K, regime: bool = False) -> pd.DataFrame:
-    """regime=True: only take signals on days the universe is in an uptrend (baseline unchanged, so it's fair)."""
+def nw_t(x: pd.Series, lag: int) -> float:
+    """t-stat of the mean with Newey-West (Bartlett) standard error: valid when overlapping trades correlate."""
+    v = np.asarray(x.dropna(), dtype=float)
+    n = len(v)
+    if n < 3:
+        return float("nan")
+    e = v - v.mean()
+    var = e @ e / n
+    for k in range(1, min(lag, n - 1) + 1):
+        var += 2 * (1 - k / (lag + 1)) * (e[k:] @ e[:-k]) / n
+    return float(v.mean() / np.sqrt(var / n)) if var > 0 else float("nan")
+
+
+def evaluate(p: Panel, name: str, hold: int = 10, top_k: int = TOP_K, regime: bool = False,
+             all_days: bool = True) -> pd.DataFrame:
+    """regime=True: only take signals on days the universe is in an uptrend (baseline unchanged, so it's fair).
+    all_days=True: every signal day counts, t-stat is Newey-West with lag hold-1 (v3 protocol);
+    False: one signal day every `hold` sessions, plain t (v1/v2 protocol)."""
     score = HYPOTHESES[name](p)
     if regime:
         score = score.where(market_uptrend(p), axis=0)
@@ -161,15 +177,15 @@ def evaluate(p: Panel, name: str, hold: int = 10, top_k: int = TOP_K, regime: bo
     rows = []
     for period, (a, b) in PERIODS.items():
         sl = slice(a, b)
-        # non-overlapping sample: one signal day every `hold` sessions, so trades don't share the same days
-        days = picks.loc[sl].index[::hold]
+        days = picks.loc[sl].index if all_days else picks.loc[sl].index[::hold]
         pk = picks.loc[days].stack().dropna()  # pandas>=2.1 stack keeps NaN slots
         bs = base.loc[days].mean(axis=1)
         daily_edge = (picks.loc[days].mean(axis=1) - bs).dropna()
         if pk.empty:
             rows.append({"hypothesis": name, "hold": hold, "period": period, "trades": 0})
             continue
-        t = daily_edge.mean() / (daily_edge.std(ddof=1) / np.sqrt(len(daily_edge))) if len(daily_edge) > 2 else np.nan
+        # sparse signals: edge days are not consecutive, but lag in sessions still bounds the overlap
+        t = nw_t(daily_edge, hold - 1 if all_days else 0)
         rows.append({
             "hypothesis": name, "hold": hold, "period": period, "trades": int(pk.size),
             "win_rate": round(float((pk > 0).mean() * 100), 1),
@@ -181,8 +197,21 @@ def evaluate(p: Panel, name: str, hold: int = 10, top_k: int = TOP_K, regime: bo
     return pd.DataFrame(rows)
 
 
-def run_all(p: Panel, holds: tuple[int, ...] = (5, 10, 20), regime: bool = False) -> pd.DataFrame:
-    return pd.concat([evaluate(p, h, hold, regime=regime) for h in HYPOTHESES for hold in holds], ignore_index=True)
+def run_all(p: Panel, holds: tuple[int, ...] = (5, 10, 20), regime: bool = False, all_days: bool = True,
+            names: list[str] | None = None) -> pd.DataFrame:
+    return pd.concat([evaluate(p, h, hold, regime=regime, all_days=all_days) for h in (names or HYPOTHESES) for hold in holds],
+                     ignore_index=True)
+
+
+def breakout52_intersection(p: Panel) -> pd.DataFrame:
+    """Step-2 variant b (declared before running): close >= 97% of the 250d high AND volume >= 2x its 20d avg."""
+    near = p.close >= 0.97 * p.high.rolling(250).max()
+    surge = p.volume / p.volume.rolling(20).mean().shift(1)
+    return surge.where(near & (surge >= 2))
+
+
+HYPOTHESES["breakout52_blend"] = composite(["near_52w_high", "volume_breakout"])
+HYPOTHESES["breakout52_intersection"] = breakout52_intersection
 
 
 def passes(r: pd.DataFrame) -> pd.DataFrame:

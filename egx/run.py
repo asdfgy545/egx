@@ -45,6 +45,30 @@ def _pre(con) -> None:
     cands = watchlist.build(sectors=sectors)
     path = watchlist.write(cands, _today())
     print(f"watchlist: {len(cands)} candidates -> {path.name}: {' '.join(c['symbol'] for c in cands)}")
+    sigs = watchlist.volume_breakout_signals()
+    watchlist.write_signals(sigs, _today())
+    print(f"VOLUME BREAKOUT (buy at today's open, hold 5 sessions): {', '.join(f'{s['symbol']} x{s['volume_surge']}' for s in sigs) or 'none'}")
+
+
+def _enter_volume_breakouts(con, quotes: dict[str, dict]) -> int:
+    """Record today's volume-breakout trades at the session OPEN (as the backtest assumes)."""
+    path = config.DATA_DIR / "signals" / f"volume_breakout_{_today()}.json"
+    if not path.exists():
+        return 0
+    new = 0
+    for s in json.loads(path.read_text(encoding="utf-8")):
+        q = quotes.get(s["symbol"])
+        # need today's session open: EGXBot quote_time is naive UTC; session 07:00-11:30 UTC
+        if not q or not q.get("open") or not str(q.get("quote_time", "")).startswith(datetime.now(timezone.utc).strftime("%Y-%m-%d")):
+            continue
+        entry = float(q["open"])
+        new += ledger.add(con, {
+            "id": f"vb:{_today()}:{s['symbol']}", "kind": "rule", "source": "VOLUME_BREAKOUT_5D", "symbol": s["symbol"],
+            "signal_time": datetime.now(CAIRO).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(),
+            "entry": entry, "t1": None, "sl": round(entry - 3 * s["atr14"], 4), "exit_rule": "time:5",
+            "setup": f"surge={s['volume_surge']}", "raw": s,
+        })
+    return new
 
 
 def _live(con) -> None:
@@ -55,6 +79,10 @@ def _live(con) -> None:
     if not wl.exists():
         raise SystemExit(f"no watchlist for {date} — run: python -m egx.run pre")
     n, _ = egxbot.snapshot()
+    quotes = {q["symbol"]: q for q in json.loads(egxbot.LIVE_QUOTES.read_text(encoding="utf-8"))["quotes"]}
+    vb = _enter_volume_breakouts(con, quotes)
+    if vb:
+        print(f"volume breakout: {vb} trades entered at the open")
     out_dir = config.DATA_DIR / "breakout"
     out_dir.mkdir(parents=True, exist_ok=True)
     decisions = evaluate_once(date, wl, egxbot.LIVE_QUOTES, out_dir / f"state_{date}.jsonl",
@@ -93,6 +121,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("pre", help="09:30 Cairo: refresh daily bars (all symbols) + build today's breakout watchlist")
     sub.add_parser("live", help="every 2 min in session: EGXBot snapshot -> breakout watcher -> ledger")
     sub.add_parser("post", help="after close: bot messages, 5m bars for ledger symbols, resolve")
+    rs = sub.add_parser("research", help="run all hypotheses (v3: all days, Newey-West t) -> data/research_v3.csv")
+    rs.add_argument("--holdout", action="store_true", help="also PRINT the 2025+ holdout (look once, at the end)")
+    rs.add_argument("--only", nargs="*", help="subset of hypothesis names")
     sub.add_parser("report", help="win rate per signal source")
     ts = sub.add_parser("tearsheet", help="quantstats HTML report of net portfolio returns -> data/tearsheet.html")
     ts.add_argument("--source", help="e.g. bot:GOLDEN_STRONG (default: all)")
@@ -142,6 +173,27 @@ def main(argv: list[str] | None = None) -> None:
         print(f"resolve: {ledger.resolve(con)}")
     elif args.cmd == "resolve":
         print(f"prices up to {prices.last_date()}: {ledger.resolve(con)}")
+    elif args.cmd == "research":
+        import pandas as pd
+
+        from . import research
+
+        snap = sorted((config.DATA_DIR / "quotes").glob("*.jsonl"))[-1]
+        sectors = {r["symbol"]: r.get("sector") or "" for r in json.loads(snap.read_text(encoding="utf-8").splitlines()[-1])["rows"]}
+        research.HYPOTHESES["sector_momentum"] = research.sector_momentum_factory(sectors)
+        unknown = set(args.only or []) - set(research.HYPOTHESES)
+        if unknown:
+            raise SystemExit(f"unknown hypotheses: {unknown}")
+        p = research.load_panel()
+        r = pd.concat([research.run_all(p, names=args.only), research.run_all(p, regime=True, names=args.only)], ignore_index=True)
+        out = config.DATA_DIR / ("research_v3.csv" if not args.only else f"research_v3_{'_'.join(args.only)}.csv")
+        r.to_csv(out, index=False)  # a subset run never overwrites the full table
+        pd.set_option("display.width", 220)
+        show = r if args.holdout else r[r.period != "holdout"]
+        print(show.to_string(index=False))
+        ps = research.passes(r)
+        print("\nPASSING (design t>=2.5 & validate t>=2 & validate net>0):")
+        print(ps.to_string() if len(ps) else "none")
     elif args.cmd == "tearsheet":
         import quantstats as qs
 

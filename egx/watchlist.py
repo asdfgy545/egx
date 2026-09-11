@@ -1,9 +1,12 @@
-"""Pre-session breakout watchlist from daily bars.
+"""Pre-session lists from daily bars.
 
-Rules are plain, stated defaults — NOT fitted to history. The ledger decides whether they work.
-  universe : ADV20 >= 10M EGP (old liquidity rule), >= 60 sessions, bars current to the last session
-  setup    : close > SMA50 (uptrend) and close within 3% below the 20-session high
-  levels   : breakout = 20-session high; SL = breakout - 1.5*ATR14; T1 = +2*ATR14; T2 = +3*ATR14
+1) volume_breakout_signals(): THE trading rule (research v3, passed design+validate, holdout positive):
+   close at a 55-day high on >= 2x 20-day volume, ADV20 >= 10M EGP, top 5 by volume surge.
+   Buy next session's OPEN, exit at the close of the 5th session, -3*ATR14 disaster stop.
+2) build(): intraday watcher watchlist (separate, measured-only experiment), stated defaults:
+  universe : ADV20 >= 10M EGP, >= 60 sessions, bars current to the last session
+  setup    : close > SMA50 and close within 3% below the 55-session high
+  levels   : breakout = 55-session high; SL = breakout - 1.5*ATR14; T1 = +2*ATR14; T2 = +3*ATR14
   rank     : 20-session return percentile vs the whole universe (= relative_strength 0..1), top 25
 """
 
@@ -29,6 +32,7 @@ def _load(db: Path) -> pd.DataFrame:
             "FROM prices WHERE symbol LIKE '%.CA' AND timestamp >= date('now', '-200 days') AND COALESCE(volume, 1) > 0",
             con,
         )
+    df = df[df["symbol"].map(config.tradable)]
     return df.drop_duplicates(["symbol", "d"]).sort_values(["symbol", "d"])
 
 
@@ -42,7 +46,7 @@ def _features(g: pd.DataFrame) -> dict | None:
         "symbol": last["symbol"],
         "last_date": last["d"],
         "close": float(last["close"]),
-        "high20": float(h.tail(20).max()),
+        "high55": float(h.tail(55).max()),
         "sma50": float(c.tail(50).mean()),
         "atr14": float(tr.tail(14).mean()),
         "ret20": float(last["close"] / c.iloc[-21] - 1),
@@ -60,12 +64,12 @@ def build(db: Path = config.PRICES_DB, sectors: dict[str, str] | None = None) ->
     pick = feats[
         (feats["adv_egp"] >= MIN_ADV_EGP)
         & (feats["close"] > feats["sma50"])
-        & (feats["close"] >= feats["high20"] * (1 - NEAR_HIGH_PCT))
+        & (feats["close"] >= feats["high55"] * (1 - NEAR_HIGH_PCT))
         & (feats["atr14"] > 0)
     ].sort_values("relative_strength", ascending=False).head(TOP_N)
     rows = []
     for f in pick.to_dict("records"):
-        b, atr = f["high20"], f["atr14"]
+        b, atr = f["high55"], f["atr14"]
         rows.append({
             "symbol": f["symbol"],
             "entry": round(b, 4),
@@ -77,11 +81,37 @@ def build(db: Path = config.PRICES_DB, sectors: dict[str, str] | None = None) ->
             "avg_volume_20d": round(f["avg_volume_20d"]),
             "adv_egp": round(f["adv_egp"]),
             "sector": (sectors or {}).get(f["symbol"], ""),
-            "signal_labels": ["NEAR_20D_HIGH", "ABOVE_SMA50"],
+            "signal_labels": ["NEAR_55D_HIGH", "ABOVE_SMA50"],
             "prev_close": f["close"],
             "last_session": last_session,
         })
     return rows
+
+
+def volume_breakout_signals(db: Path = config.PRICES_DB, top_k: int = 5) -> list[dict]:
+    """The research-validated rule, computed with the SAME function the backtest used (research.volume_breakout)."""
+    from . import research
+
+    start = (pd.Timestamp.now() - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+    p = research.load_panel(db, start=start)
+    score = research.volume_breakout(p)
+    liquid = (p.close * p.volume).rolling(20).mean() >= research.MIN_ADV_EGP
+    last = p.close.index[-1]
+    today = score.loc[last].where(liquid.loc[last]).dropna().sort_values(ascending=False).head(top_k)
+    tr = pd.concat([p.high - p.low, (p.high - p.close.shift()).abs(), (p.low - p.close.shift()).abs()]).groupby(level=0).max()
+    atr = tr.rolling(14).mean().loc[last]
+    return [{
+        "symbol": s, "signal_date": f"{last:%Y-%m-%d}", "volume_surge": round(float(v), 2),
+        "close": float(p.close.at[last, s]), "atr14": round(float(atr[s]), 4),
+        "adv_egp": round(float((p.close[s] * p.volume[s]).tail(20).mean())),
+    } for s, v in today.items()]
+
+
+def write_signals(rows: list[dict], date: str) -> Path:
+    path = config.DATA_DIR / "signals" / f"volume_breakout_{date}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    return path
 
 
 def write(rows: list[dict], date: str) -> Path:
