@@ -40,10 +40,10 @@ def _utc(ts: float, fmt: str) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(fmt)
 
 
-def update_daily(symbols: list[str], db: Path = config.PRICES_DB) -> dict[str, int]:
+def update_daily(symbols: list[str], db: Path = config.PRICES_DB, bars: int = 5000) -> dict[str, int]:
     """Replace each symbol's daily history from TradingView's first returned date onward."""
     syms = sorted({s.upper().removesuffix(".CA") for s in symbols})
-    fetched = asyncio.run(_fetch_many(syms, "1D", 5000))
+    fetched = asyncio.run(_fetch_many(syms, "1D", bars))
     written: dict[str, int] = {}
     with sqlite3.connect(db) as con:
         for sym, bars in fetched.items():

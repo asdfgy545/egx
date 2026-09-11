@@ -6,10 +6,10 @@ import argparse
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import bot, config, egxbot, ledger, prices, tv
+from . import bot, config, egxbot, ledger, prices, tv, watchlist
 from .breakout.cairo_time import CAIRO
 
 
@@ -25,6 +25,53 @@ def _import_json(path: Path) -> list[dict]:
             "setup": s.get("setup"), "raw": s,
         })
     return out
+
+
+def _today() -> str:
+    return datetime.now(CAIRO).strftime("%Y-%m-%d")
+
+
+def _pre(con) -> None:
+    exp = egxbot.token_expiry()
+    if exp is None or (exp - datetime.now(exp.tzinfo)).days < 2:
+        print(f"WARNING: EGXBot token expires {exp} — run: python -m egx.run egxbot-login")
+    n, _ = egxbot.snapshot()  # fresh symbol list + sectors
+    rows = json.loads(egxbot.LIVE_QUOTES.read_text(encoding="utf-8"))["quotes"]
+    syms = [q["symbol"] for q in rows]
+    got = tv.update_daily(syms, bars=30)
+    print(f"daily bars: {sum(1 for v in got.values() if v)}/{len(syms)} symbols refreshed")
+    sectors = {r["symbol"]: r.get("sector") or "" for r in json.loads(
+        (egxbot.SNAPSHOT_DIR / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl").read_text(encoding="utf-8").splitlines()[-1])["rows"]}
+    cands = watchlist.build(sectors=sectors)
+    path = watchlist.write(cands, _today())
+    print(f"watchlist: {len(cands)} candidates -> {path.name}: {' '.join(c['symbol'] for c in cands)}")
+
+
+def _live(con) -> None:
+    from .breakout.breakout_watcher import evaluate_once
+
+    date = _today()
+    wl = config.DATA_DIR / "watchlist" / f"watchlist_{date}.json"
+    if not wl.exists():
+        raise SystemExit(f"no watchlist for {date} — run: python -m egx.run pre")
+    n, _ = egxbot.snapshot()
+    out_dir = config.DATA_DIR / "breakout"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    decisions = evaluate_once(date, wl, egxbot.LIVE_QUOTES, out_dir / f"state_{date}.jsonl",
+                              dry_run=True, report_out=out_dir / f"report_{date}.json")
+    new = 0
+    for d in decisions:
+        if d.get("outcome") in ("BREAKOUT_CONFIRMED", "PRE_BREAKOUT_WATCH") and d.get("price") and d.get("t1") and d.get("sl"):
+            # first occurrence per symbol/outcome/day; entry = live price at the alert, as a real order would get
+            new += ledger.add(con, {
+                "id": f"breakout:{date}:{d['symbol']}:{d['outcome']}", "kind": "breakout", "source": d["outcome"],
+                "symbol": d["symbol"], "signal_time": datetime.now(CAIRO).isoformat(timespec="seconds"),
+                "entry": d["price"], "t1": d["t1"], "sl": d["sl"], "setup": f"score={d.get('score')}", "raw": d,
+            })
+    counts: dict[str, int] = {}
+    for d in decisions:
+        counts[d.get("outcome", "?")] = counts.get(d.get("outcome", "?"), 0) + 1
+    print(f"{n} quotes | {len(decisions)} decisions {counts} | {new} new ledger signals")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -43,6 +90,9 @@ def main(argv: list[str] | None = None) -> None:
     lg.add_argument("--telegram-id", default=os.environ.get("EGXBOT_TELEGRAM_ID"))
     sub.add_parser("snapshot", help="save one EGXBot market-watch snapshot (run every few minutes in session)")
     sub.add_parser("resolve", help="resolve open signals against daily prices")
+    sub.add_parser("pre", help="09:30 Cairo: refresh daily bars (all symbols) + build today's breakout watchlist")
+    sub.add_parser("live", help="every 2 min in session: EGXBot snapshot -> breakout watcher -> ledger")
+    sub.add_parser("post", help="after close: bot messages, 5m bars for ledger symbols, resolve")
     sub.add_parser("report", help="win rate per signal source")
     ts = sub.add_parser("tearsheet", help="quantstats HTML report of net portfolio returns -> data/tearsheet.html")
     ts.add_argument("--source", help="e.g. bot:GOLDEN_STRONG (default: all)")
@@ -76,6 +126,20 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "snapshot":
         n, path = egxbot.snapshot()
         print(f"{n} quotes -> {path.name} + live_quotes.json")
+    elif args.cmd == "pre":
+        _pre(con)
+    elif args.cmd == "live":
+        _live(con)
+    elif args.cmd == "post":
+        try:
+            sigs = asyncio.run(bot.fetch(12))
+            print(f"bot: {len(sigs)} signals, {sum(ledger.add(con, s) for s in sigs)} new")
+        except Exception as e:  # Telegram down/expired must not block resolution
+            print(f"bot fetch failed: {e}")
+        syms = [r[0] for r in con.execute("SELECT DISTINCT symbol FROM signals WHERE status = 'OPEN'")]
+        print(f"5m bars: {sum(tv.update_intraday(syms).values())} for {len(syms)} open symbols")
+        tv.update_daily(syms, bars=30)
+        print(f"resolve: {ledger.resolve(con)}")
     elif args.cmd == "resolve":
         print(f"prices up to {prices.last_date()}: {ledger.resolve(con)}")
     elif args.cmd == "tearsheet":
