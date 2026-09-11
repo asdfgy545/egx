@@ -1,0 +1,7 @@
+question,variant,period,trades,avg_net,win_rate,improvement_vs_E0,paired_t
+Q1,E0,design,758,2.04,54.4,0.0,
+Q1,E1,design,760,2.03,48.5,0.06,0.23
+Q1,E2,design,760,1.11,55.3,-0.91,-3.62
+Q1,E0,validate,466,2.52,49.5,0.0,
+Q1,E1,validate,468,2.17,43.7,-0.33,-0.67
+Q1,E2,validate,468,0.68,49.7,-1.88,-3.86

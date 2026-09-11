@@ -1,0 +1,5 @@
+question,variant,period,trades,avg_net,win_rate,edge_vs_same_tier,nw_t
+Q2,L_hi,design,77,2.8,63.6,1.32,2.32
+Q2,L_hi,validate,103,2.18,56.3,0.51,0.52
+Q2,L_lo,design,686,1.98,53.8,1.55,3.61
+Q2,L_lo,validate,388,2.76,48.2,2.24,2.12

@@ -1,0 +1,3 @@
+question,variant,period,trades_kept,trades_skipped,avg_net_kept,avg_net_skipped,avg_net_all,improvement,welch_t
+Q3,G3,design,736,22,2.03,2.4,2.04,-0.01,-0.23
+Q3,G3,validate,466,0,2.52,,2.52,0.0,
