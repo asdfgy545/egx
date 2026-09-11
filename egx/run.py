@@ -207,6 +207,14 @@ def main(argv: list[str] | None = None) -> None:
         print(f"resolve: {ledger.resolve(con)}")
         print(f"backup: {_backup_ledger(con)}")
         text = card.close_summary(con, _today())
+        try:
+            from . import openstock
+
+            brief = openstock.fetch_brief()
+            print(f"openstock: {openstock.save(brief).name}")
+            text += "\nMarket: " + openstock.summary(brief)
+        except Exception as e:  # optional source: never fails the post job
+            print(f"openstock skipped: {e}")
         if datetime.now(CAIRO).weekday() == 3:  # Thursday = last session of the EGX week
             text += "\n\n" + card.scoreboard(con)
         print(text)
